@@ -33,7 +33,7 @@ ExactNearestNeighborIterator::Params::Params(Params&& rhs) = default;
 ExactNearestNeighborIterator::Params::~Params() = default;
 
 bool ExactNearestNeighborIterator::should_skip_with_filter(const GlobalFilter& filter) {
-    // count() is cached by the bitvector based filters, so this is cheap.
+    // Decided once per iterator. count() is cached by the bitvector based filters, so this is cheap.
     return filter.is_active() && (filter.count() < filter_skip_max_pass_ratio * filter.size());
 }
 

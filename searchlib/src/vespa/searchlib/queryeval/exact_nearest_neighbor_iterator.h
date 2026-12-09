@@ -45,7 +45,8 @@ public:
     /**
      * A strict iterator with an active filter skips directly between documents passing the
      * filter when the filter pass ratio is below this limit. For denser filters, testing
-     * each docid is cheaper.
+     * each docid is cheaper: the next passing docid is then almost always the next docid, and
+     * a bit scan per candidate costs more than a bit test (measured ~5% slower at 100% pass rate).
      **/
     static constexpr double filter_skip_max_pass_ratio = 0.75;
     static bool should_skip_with_filter(const GlobalFilter& filter);

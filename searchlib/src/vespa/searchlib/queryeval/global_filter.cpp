@@ -99,6 +99,7 @@ struct MultiBitVectorFilter : public GlobalFilter {
         }
         for (; i < vectors.size(); ++i) {
             uint32_t found = next_true_bit(*vectors[i], docid, end);
+            // Done when a passing docid is found, or when this part reaches 'end' (later parts are beyond it).
             if ((found != end) || (vectors[i]->size() >= end)) {
                 return found;
             }
