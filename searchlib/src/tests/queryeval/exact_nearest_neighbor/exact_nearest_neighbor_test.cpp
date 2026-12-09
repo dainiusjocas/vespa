@@ -20,6 +20,8 @@
 #include <vespa/vespalib/gtest/gtest.h>
 #include <vespa/vespalib/util/stringfmt.h>
 
+#include <algorithm>
+
 #define EPS 1.0e-6
 
 using search::AttributeVector;
@@ -295,6 +297,207 @@ void verify_iterator_collects_statistics(const std::string& attribute_tensor_typ
 TEST_P(ExactNearestNeighborIteratorParameterizedTest, require_that_iterator_collects_statistics) {
     auto param = GetParam();
     verify_iterator_collects_statistics(param.attribute_tensor_type_spec, param.query_tensor_type_spec);
+}
+
+TEST(ExactNearestNeighborIteratorTest, strict_iterator_skips_documents_not_passing_multi_part_filter) {
+    Fixture fixture(denseSpecFloat);
+    constexpr uint32_t num_docs = 200;
+    fixture.ensureSpace(num_docs);
+    for (uint32_t docid = 1; docid <= num_docs; ++docid) {
+        fixture.setTensor(docid, double(docid % 17), double(docid % 5));
+    }
+    uint32_t              docid_limit = fixture._attr->getNumDocs();
+    std::vector<uint32_t> splits = {1, 40, 90, 90, 150, docid_limit}; // includes an empty part [90, 90)
+    std::vector<uint32_t> passing;
+    std::vector<std::unique_ptr<BitVector>> parts;
+    for (size_t i = 0; i + 1 < splits.size(); ++i) {
+        parts.push_back(BitVector::create(splits[i], splits[i + 1]));
+    }
+    for (uint32_t docid = 1; docid < docid_limit; ++docid) {
+        // passing docs only in some parts, and right at part boundaries
+        if ((docid < 90 && docid % 13 == 0) || docid == 39 || docid == 40 || docid == 150 ||
+            docid == docid_limit - 1) {
+            passing.push_back(docid);
+            size_t i = 0;
+            while (docid >= parts[i]->size()) {
+                ++i;
+            }
+            parts[i]->setBit(docid);
+        }
+    }
+    for (auto& part : parts) {
+        part->invalidateCachedCount();
+    }
+    auto query = createTensor(denseSpecFloat, 3.0, 1.0);
+
+    fixture._global_filter = GlobalFilter::create(std::move(parts));
+    auto multi_strict = get_search_stats<true>(fixture, *query);
+    SimpleResult multi_strict_result = find_matches<true>(fixture, *query);
+    SimpleResult multi_non_strict_result = find_matches<false>(fixture, *query);
+
+    fixture.setFilter(passing);
+    SimpleResult single_strict_result = find_matches<true>(fixture, *query);
+
+    EXPECT_EQ(multi_strict->exact_nns_distances_computed(), passing.size());
+    EXPECT_EQ(multi_strict_result, multi_non_strict_result);
+    EXPECT_EQ(multi_strict_result, single_strict_result);
+    // All hits must pass the filter, and with an unlimited threshold the first passing doc is always a hit.
+    for (uint32_t i = 0; i < multi_strict_result.getHitCount(); ++i) {
+        uint32_t hit = multi_strict_result.getHit(i);
+        EXPECT_TRUE(std::find(passing.begin(), passing.end(), hit) != passing.end()) << hit;
+    }
+    ASSERT_GT(multi_strict_result.getHitCount(), 0u);
+    EXPECT_EQ(multi_strict_result.getHit(0), passing[0]);
+}
+
+TEST(ExactNearestNeighborIteratorTest, filter_skipping_is_only_used_for_sparse_filters) {
+    EXPECT_FALSE(ExactNearestNeighborIterator::should_skip_with_filter(*GlobalFilter::create()));
+    std::vector<uint32_t> sparse = {10, 20, 30};
+    EXPECT_TRUE(ExactNearestNeighborIterator::should_skip_with_filter(*GlobalFilter::create(sparse, 100)));
+    std::vector<uint32_t> dense;
+    for (uint32_t docid = 1; docid < 100; ++docid) {
+        if (docid % 10 != 0) {
+            dense.push_back(docid);
+        }
+    }
+    EXPECT_FALSE(ExactNearestNeighborIterator::should_skip_with_filter(*GlobalFilter::create(dense, 100)));
+    auto limit = static_cast<uint32_t>(ExactNearestNeighborIterator::filter_skip_max_pass_ratio * 100);
+    std::vector<uint32_t> below(dense.begin(), dense.begin() + (limit - 1));
+    std::vector<uint32_t> at(dense.begin(), dense.begin() + limit);
+    EXPECT_TRUE(ExactNearestNeighborIterator::should_skip_with_filter(*GlobalFilter::create(below, 100)));
+    EXPECT_FALSE(ExactNearestNeighborIterator::should_skip_with_filter(*GlobalFilter::create(at, 100)));
+}
+
+TEST(ExactNearestNeighborIteratorTest, strict_iterator_with_dense_filter_returns_filtered_results) {
+    Fixture fixture(denseSpecFloat);
+    constexpr uint32_t num_docs = 200;
+    fixture.ensureSpace(num_docs);
+    for (uint32_t docid = 1; docid <= num_docs; ++docid) {
+        fixture.setTensor(docid, double(docid % 17), double(docid % 5));
+    }
+    std::vector<uint32_t> passing;
+    for (uint32_t docid = 1; docid <= num_docs; ++docid) {
+        if (docid % 7 != 0) {
+            passing.push_back(docid);
+        }
+    }
+    fixture.setFilter(passing);
+    ASSERT_FALSE(ExactNearestNeighborIterator::should_skip_with_filter(*fixture._global_filter));
+    auto         query = createTensor(denseSpecFloat, 3.0, 1.0);
+    auto         stats = get_search_stats<true>(fixture, *query);
+    SimpleResult strict_result = find_matches<true>(fixture, *query);
+    SimpleResult non_strict_result = find_matches<false>(fixture, *query);
+    EXPECT_EQ(stats->exact_nns_distances_computed(), passing.size());
+    EXPECT_EQ(strict_result, non_strict_result);
+    for (uint32_t i = 0; i < strict_result.getHitCount(); ++i) {
+        EXPECT_NE(strict_result.getHit(i) % 7, 0u) << strict_result.getHit(i);
+    }
+}
+
+// Filter not backed by bitvectors; exercises GlobalFilter::check()/next_passing() via virtual calls.
+// Passes multiples of 'mod' (or all other docids when 'invert' is set).
+struct ModuloFilter : GlobalFilter {
+    uint32_t limit;
+    uint32_t mod;
+    bool     invert;
+    ModuloFilter(uint32_t limit_in, uint32_t mod_in, bool invert_in) : limit(limit_in), mod(mod_in), invert(invert_in) {}
+    bool is_active() const override { return true; }
+    uint32_t size() const override { return limit; }
+    uint32_t count() const override { return invert ? (limit - 1 - (limit - 1) / mod) : (limit - 1) / mod; }
+    bool check(uint32_t docid) const override { return ((docid % mod) == 0) != invert; }
+};
+
+std::vector<uint32_t> seek_range(SearchIterator& search, uint32_t begin, uint32_t end) {
+    std::vector<uint32_t> hits;
+    search.initRange(begin, end);
+    for (uint32_t docid = search.seekFirst(begin); !search.isAtEnd(docid); docid = search.seekNext(docid + 1)) {
+        hits.push_back(docid);
+    }
+    return hits;
+}
+
+// dense: filter passes 4/5 of the docs (strict iterator tests each docid), otherwise 1/3 (strict iterator skips)
+void verify_ranges_and_generic_filter(bool strict, bool dense) {
+    const uint32_t mod = dense ? 5 : 3;
+    auto           passes = [dense, mod](uint32_t docid) { return ((docid % mod) == 0) != dense; };
+    Fixture fixture(denseSpecFloat);
+    constexpr uint32_t num_docs = 100;
+    fixture.ensureSpace(num_docs);
+    for (uint32_t docid = 1; docid <= num_docs; ++docid) {
+        fixture.setTensor(docid, double(docid % 17), double(docid % 5));
+    }
+    uint32_t              docid_limit = fixture._attr->getNumDocs();
+    std::vector<uint32_t> expect;
+    for (uint32_t docid = 1; docid < docid_limit; ++docid) {
+        if (passes(docid)) {
+            expect.push_back(docid);
+        }
+    }
+    auto query = createTensor(denseSpecFloat, 3.0, 1.0);
+    // readonly distance heap: every document passing the filter is a hit regardless of order
+    auto  md = MatchData::makeTestInstance(1, 1);
+    auto& tfmd = *(md->resolveTermField(0));
+    auto  make_search = [&](const GlobalFilter& filter, NearestNeighborDistanceHeap& heap) {
+        return ExactNearestNeighborIterator::create(nullptr, strict, tfmd,
+                                                    std::make_unique<DistanceCalculator>(*fixture._attr, *query),
+                                                    heap, filter, true);
+    };
+    std::vector<std::unique_ptr<BitVector>> parts;
+    parts.push_back(BitVector::create(1, 30));
+    parts.push_back(BitVector::create(30, 64));
+    parts.push_back(BitVector::create(64, docid_limit));
+    for (uint32_t docid : expect) {
+        for (auto& part : parts) {
+            if (docid < part->size()) {
+                part->setBit(docid);
+                break;
+            }
+        }
+    }
+    for (auto& part : parts) {
+        part->invalidateCachedCount();
+    }
+    auto             multi = GlobalFilter::create(std::move(parts));
+    ModuloFilter generic(docid_limit, mod, dense);
+    EXPECT_EQ(ExactNearestNeighborIterator::should_skip_with_filter(*multi), !dense);
+    EXPECT_EQ(ExactNearestNeighborIterator::should_skip_with_filter(generic), !dense);
+    for (const GlobalFilter* filter : std::initializer_list<const GlobalFilter*>{multi.get(), &generic}) {
+        NearestNeighborDistanceHeap heap(2);
+        auto                        search = make_search(*filter, heap);
+        if (strict) {
+            EXPECT_EQ(seek_range(*search, 1, docid_limit), expect);
+            // re-initializing the same iterator (also going backwards) gives the same result
+            EXPECT_EQ(seek_range(*search, 1, docid_limit), expect);
+            // split ranges, as used by multi-threaded matching, crossing filter part boundaries
+            std::vector<uint32_t> combined;
+            for (auto [b, e] : std::vector<std::pair<uint32_t, uint32_t>>{{1, 31}, {31, 70}, {70, docid_limit}}) {
+                auto hits = seek_range(*search, b, e);
+                combined.insert(combined.end(), hits.begin(), hits.end());
+            }
+            EXPECT_EQ(combined, expect);
+            // going backwards within an already used iterator
+            EXPECT_EQ(seek_range(*search, 50, docid_limit),
+                      std::vector<uint32_t>(std::lower_bound(expect.begin(), expect.end(), 50u), expect.end()));
+        } else {
+            search->initRange(1, docid_limit);
+            for (uint32_t docid = 1; docid < docid_limit; ++docid) {
+                EXPECT_EQ(search->seek(docid), passes(docid)) << docid;
+            }
+            search->initRange(1, docid_limit);
+            EXPECT_EQ(search->seek(3), passes(3));
+            EXPECT_EQ(search->seek(4), passes(4));
+        }
+    }
+}
+
+TEST(ExactNearestNeighborIteratorTest, strict_iterator_handles_ranges_and_generic_filters) {
+    verify_ranges_and_generic_filter(true, false);
+    verify_ranges_and_generic_filter(true, true);
+}
+
+TEST(ExactNearestNeighborIteratorTest, non_strict_iterator_handles_ranges_and_generic_filters) {
+    verify_ranges_and_generic_filter(false, false);
+    verify_ranges_and_generic_filter(false, true);
 }
 
 TEST(NnsIndexIteratorTest, require_that_iterator_collects_statistics_for_multiple_subspaces) {

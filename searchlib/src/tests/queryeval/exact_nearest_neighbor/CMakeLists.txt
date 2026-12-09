@@ -8,3 +8,11 @@ vespa_add_executable(searchlib_exact_nearest_neighbor_test_app TEST
     GTest::gtest
 )
 vespa_add_test(NAME searchlib_exact_nearest_neighbor_test_app COMMAND searchlib_exact_nearest_neighbor_test_app)
+
+vespa_add_executable(searchlib_exact_nearest_neighbor_benchmark_app
+    SOURCES
+    exact_nearest_neighbor_benchmark.cpp
+    DEPENDS
+    vespa_searchlib
+)
+# Note: this is a benchmark and should not be executed as a unit test, so the vespa_add_test() command is not specified.

@@ -42,6 +42,14 @@ public:
 
     explicit ExactNearestNeighborIterator(Params params_in) : _params(std::move(params_in)) {}
 
+    /**
+     * A strict iterator with an active filter skips directly between documents passing the
+     * filter when the filter pass ratio is below this limit. For denser filters, testing
+     * each docid is cheaper.
+     **/
+    static constexpr double filter_skip_max_pass_ratio = 0.75;
+    static bool should_skip_with_filter(const GlobalFilter& filter);
+
     static std::unique_ptr<ExactNearestNeighborIterator>
     create(std::shared_ptr<QueryEvalStats> stats, bool strict, fef::TermFieldMatchData& tfmd,
            std::unique_ptr<search::tensor::DistanceCalculator> distance_calc,

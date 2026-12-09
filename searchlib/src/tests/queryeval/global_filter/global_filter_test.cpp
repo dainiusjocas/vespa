@@ -42,6 +42,37 @@ void verify(const GlobalFilter& filter, uint32_t nth = 11, uint32_t limit = 100)
         }
     }
     EXPECT_EQ(filter.count(), my_count);
+    // next_passing(docid, end) must return the first docid in [docid, end) passing the filter, or end.
+    // Also covers docid 0, docids at/after 'end' and an 'end' beyond the filter size.
+    for (uint32_t end : {0u, 1u, limit / 2, limit - 1, limit, limit + 10}) {
+        for (uint32_t docid = 0; docid <= end + 1; ++docid) {
+            uint32_t expect = end;
+            for (uint32_t i = std::max(docid, 1u); i < std::min(end, limit); ++i) {
+                if ((i % nth) == 0) {
+                    expect = i;
+                    break;
+                }
+            }
+            EXPECT_EQ(filter.next_passing(docid, end), expect) << "docid=" << docid << ", end=" << end;
+        }
+    }
+}
+
+struct EveryThirdFilter : GlobalFilter {
+    bool is_active() const override { return true; }
+    uint32_t size() const override { return 100; }
+    uint32_t count() const override { return 33; }
+    bool check(uint32_t docid) const override { return (docid % 3) == 0; }
+};
+
+TEST(GlobalFilterTest, default_next_passing_uses_check) {
+    EveryThirdFilter filter;
+    EXPECT_EQ(filter.next_passing(1, 100), 3);
+    EXPECT_EQ(filter.next_passing(3, 100), 3);
+    EXPECT_EQ(filter.next_passing(4, 100), 6);
+    EXPECT_EQ(filter.next_passing(97, 100), 99);
+    EXPECT_EQ(filter.next_passing(4, 6), 6);
+    EXPECT_EQ(filter.next_passing(50, 50), 50);
 }
 
 TEST(GlobalFilterTest, create_can_make_test_filter) {

@@ -32,6 +32,11 @@ ExactNearestNeighborIterator::Params::Params(Params&& rhs) = default;
 
 ExactNearestNeighborIterator::Params::~Params() = default;
 
+bool ExactNearestNeighborIterator::should_skip_with_filter(const GlobalFilter& filter) {
+    // count() is cached by the bitvector based filters, so this is cheap.
+    return filter.is_active() && (filter.count() < filter_skip_max_pass_ratio * filter.size());
+}
+
 /**
  * Search iterator for K nearest neighbor matching.
  * Uses unpack() as feedback mechanism to track which matches actually became hits.
@@ -45,12 +50,28 @@ public:
         : ExactNearestNeighborIterator(std::move(params_in)),
           _lastScore(0.0),
           _readonly_distance_heap(readonly_distance_heap),
+          _skip_with_filter(strict && has_filter && should_skip_with_filter(params().filter)),
           _distance_offset(params().distance_calc->distances_computed()) {}
 
     ~ExactNearestNeighborImpl() override;
 
     void doSeek(uint32_t docId) override {
         double distanceLimit = params().distanceHeap.distanceLimit();
+        if (strict && has_filter && _skip_with_filter) {
+            // Let the filter skip directly to the next candidate instead of checking every docid.
+            const GlobalFilter& filter = params().filter;
+            const uint32_t      end = getEndId();
+            for (docId = filter.next_passing(docId, end); docId < end; docId = filter.next_passing(docId + 1, end)) {
+                double d = computeDistance(docId, distanceLimit);
+                if (d <= distanceLimit) {
+                    _lastScore = d;
+                    setDocId(docId);
+                    return;
+                }
+            }
+            setAtEnd();
+            return;
+        }
         while (__builtin_expect((docId < getEndId()), true)) {
             if ((!has_filter) || params().filter.check(docId)) {
                 double d = computeDistance(docId, distanceLimit);
@@ -86,6 +107,7 @@ private:
 
     double     _lastScore;
     const bool _readonly_distance_heap;
+    const bool _skip_with_filter;
     size_t     _distance_offset;
 };
 

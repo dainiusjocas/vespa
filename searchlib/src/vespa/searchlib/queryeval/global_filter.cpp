@@ -13,6 +13,7 @@
 #include <vespa/vespalib/util/require.h>
 #include <vespa/vespalib/util/thread_bundle.h>
 
+#include <algorithm>
 #include <cstdint>
 
 using search::engine::Trace;
@@ -42,9 +43,22 @@ struct EmptyFilter : GlobalFilter {
     uint32_t size() const override { return docid_limit; }
     uint32_t count() const override { return 0; }
     bool check(uint32_t) const override { return false; }
+    uint32_t next_passing(uint32_t, uint32_t end) const override { return end; }
 };
 
 EmptyFilter::~EmptyFilter() = default;
+
+// First set bit in [docid, min(end, bits.size())), or 'end' if none.
+// Relies on the guard bit at bits.size() to terminate getNextTrueBit().
+uint32_t next_true_bit(const BitVector& bits, uint32_t docid, uint32_t end) noexcept {
+    uint32_t first = std::max(docid, bits.getStartIndex());
+    uint32_t limit = std::min(end, bits.size());
+    if (first >= limit) {
+        return end;
+    }
+    uint32_t found = bits.getNextTrueBit(first);
+    return (found < limit) ? found : end;
+}
 
 struct BitVectorFilter : public GlobalFilter {
     std::unique_ptr<BitVector> vector;
@@ -53,6 +67,7 @@ struct BitVectorFilter : public GlobalFilter {
     uint32_t size() const override { return vector->size(); }
     uint32_t count() const override { return vector->countTrueBits(); }
     bool check(uint32_t docid) const override { return vector->testBit(docid); }
+    uint32_t next_passing(uint32_t docid, uint32_t end) const override { return next_true_bit(*vector, docid, end); }
 };
 
 struct MultiBitVectorFilter : public GlobalFilter {
@@ -75,6 +90,20 @@ struct MultiBitVectorFilter : public GlobalFilter {
             ++i;
         }
         return vectors[i]->testBit(docid);
+    }
+    uint32_t next_passing(uint32_t docid, uint32_t end) const override {
+        // Start in the part containing 'docid' and move on to later parts only when exhausted.
+        size_t i = 0;
+        while ((i < splits.size()) && (docid >= splits[i])) {
+            ++i;
+        }
+        for (; i < vectors.size(); ++i) {
+            uint32_t found = next_true_bit(*vectors[i], docid, end);
+            if ((found != end) || (vectors[i]->size() >= end)) {
+                return found;
+            }
+        }
+        return end;
     }
 };
 
@@ -149,6 +178,15 @@ void insert_traces(Trace* trace, const std::vector<MakePart>& parts) {
 
 GlobalFilter::GlobalFilter() noexcept = default;
 GlobalFilter::~GlobalFilter() = default;
+
+uint32_t GlobalFilter::next_passing(uint32_t docid, uint32_t end) const {
+    for (; docid < end; ++docid) {
+        if (check(docid)) {
+            return docid;
+        }
+    }
+    return end;
+}
 
 std::shared_ptr<GlobalFilter> GlobalFilter::create() {
     return std::make_shared<Inactive>();

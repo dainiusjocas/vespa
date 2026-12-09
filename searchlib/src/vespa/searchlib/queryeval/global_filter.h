@@ -38,6 +38,13 @@ public:
     virtual uint32_t size() const = 0;
     virtual uint32_t count() const = 0;
     virtual bool check(uint32_t docid) const = 0;
+    /**
+     * Returns the first docid in [docid, end) that passes the filter, or 'end' if there is none.
+     * The default implementation calls check() for each docid. Bitvector based filters override
+     * this to skip directly to the next set bit, which makes the cost proportional to the number
+     * of passing documents instead of the size of the docid space.
+     **/
+    virtual uint32_t next_passing(uint32_t docid, uint32_t end) const;
     virtual ~GlobalFilter();
 
     const GlobalFilter* ptr_if_active() const { return is_active() ? this : nullptr; }
