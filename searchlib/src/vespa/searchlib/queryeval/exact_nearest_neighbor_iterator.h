@@ -50,10 +50,19 @@ public:
     static constexpr double filter_skip_max_pass_ratio = 0.75;
     static bool should_skip_with_filter(const GlobalFilter& filter);
 
+    /**
+     * When tensor prefetching is enabled (rank property 'vespa.matching.nns.prefetch_tensors'), a strict
+     * iterator prefetches the tensor of the candidate this many candidates ahead of the one for which
+     * the distance is computed. This hides memory latency when the tensors are not in cache, which is
+     * the common case for large attributes and for documents spread out by a selective filter.
+     **/
+    static constexpr uint32_t prefetch_distance = 16;
+
     static std::unique_ptr<ExactNearestNeighborIterator>
     create(std::shared_ptr<QueryEvalStats> stats, bool strict, fef::TermFieldMatchData& tfmd,
            std::unique_ptr<search::tensor::DistanceCalculator> distance_calc,
-           NearestNeighborDistanceHeap& distanceHeap, const GlobalFilter& filter, bool readonly_distance_heap);
+           NearestNeighborDistanceHeap& distanceHeap, const GlobalFilter& filter, bool readonly_distance_heap,
+           bool prefetch_tensors = false);
 
     const Params& params() const { return _params; }
 

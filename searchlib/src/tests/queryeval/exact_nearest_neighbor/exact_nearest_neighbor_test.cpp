@@ -78,6 +78,7 @@ struct Fixture {
     std::shared_ptr<TensorAttribute> _attr;
     std::shared_ptr<GlobalFilter>    _global_filter;
     MatchingPhase                    _matching_phase;
+    bool                             _prefetch_tensors;
 
     Fixture(const std::string& typeSpec)
         : _cfg(BasicType::TENSOR, CollectionType::SINGLE),
@@ -85,7 +86,8 @@ struct Fixture {
           _typeSpec(typeSpec),
           _attr(),
           _global_filter(GlobalFilter::create()),
-          _matching_phase(MatchingPhase::FIRST_PHASE) {
+          _matching_phase(MatchingPhase::FIRST_PHASE),
+          _prefetch_tensors(false) {
         _cfg.setTensorType(ValueType::from_spec(typeSpec));
         _attr = make_attr(_name, _cfg);
         _attr->addReservedDoc();
@@ -132,9 +134,9 @@ SimpleResult find_matches_impl(std::shared_ptr<QueryEvalStats> stats, Fixture& e
     NearestNeighborDistanceHeap dh(2);
     dh.set_distance_threshold(threshold);
     const GlobalFilter& filter = *env._global_filter;
-    auto                search = ExactNearestNeighborIterator::create(std::move(stats), strict, tfmd,
-                                                                      std::make_unique<DistanceCalculator>(attr, qtv), dh, filter,
-                                                                      env._matching_phase != MatchingPhase::FIRST_PHASE);
+    auto                search = ExactNearestNeighborIterator::create(
+        std::move(stats), strict, tfmd, std::make_unique<DistanceCalculator>(attr, qtv), dh, filter,
+        env._matching_phase != MatchingPhase::FIRST_PHASE, env._prefetch_tensors);
     return SimpleResult().search(*search, attr.getNumDocs());
 }
 
@@ -152,8 +154,9 @@ std::shared_ptr<QueryEvalStats> get_search_stats(Fixture& env, const Value& qtv,
 }
 
 void verify_iterator_returns_expected_results(const std::string& attribute_tensor_type_spec,
-                                              const std::string& query_tensor_type_spec) {
+                                              const std::string& query_tensor_type_spec, bool prefetch_tensors) {
     Fixture fixture(attribute_tensor_type_spec);
+    fixture._prefetch_tensors = prefetch_tensors;
     fixture.ensureSpace(6);
     fixture.setTensor(1, 3.0, 4.0);
     fixture.setTensor(2, 6.0, 8.0);
@@ -208,9 +211,12 @@ void verify_iterator_returns_expected_results(const std::string& attribute_tenso
 struct TestParam {
     std::string attribute_tensor_type_spec;
     std::string query_tensor_type_spec;
-    TestParam(const std::string& attribute_tensor_type_spec_in, const std::string& query_tensor_type_spec_in) noexcept
+    bool        prefetch_tensors;
+    TestParam(const std::string& attribute_tensor_type_spec_in, const std::string& query_tensor_type_spec_in,
+              bool prefetch_tensors_in = false) noexcept
         : attribute_tensor_type_spec(attribute_tensor_type_spec_in),
-          query_tensor_type_spec(query_tensor_type_spec_in) {}
+          query_tensor_type_spec(query_tensor_type_spec_in),
+          prefetch_tensors(prefetch_tensors_in) {}
     TestParam(const TestParam&) noexcept;
     TestParam& operator=(TestParam&) noexcept = delete;
     TestParam(TestParam&&) noexcept = default;
@@ -222,25 +228,29 @@ TestParam::TestParam(const TestParam&) noexcept = default;
 TestParam::~TestParam() = default;
 
 std::ostream& operator<<(std::ostream& os, const TestParam& param) {
-    os << "{" << param.attribute_tensor_type_spec << ", " << param.query_tensor_type_spec << "}";
+    os << "{" << param.attribute_tensor_type_spec << ", " << param.query_tensor_type_spec
+       << (param.prefetch_tensors ? ", prefetch_tensors" : "") << "}";
     return os;
 }
 
 struct ExactNearestNeighborIteratorParameterizedTest : public ::testing::TestWithParam<TestParam> {};
 
-INSTANTIATE_TEST_SUITE_P(ExactNearestNeighborIteratorTestSuite, ExactNearestNeighborIteratorParameterizedTest,
-                         ::testing::Values(TestParam(denseSpecDouble, denseSpecDouble),
-                                           TestParam(denseSpecFloat, denseSpecFloat),
-                                           TestParam(mixed_spec, denseSpecDouble)));
+INSTANTIATE_TEST_SUITE_P(
+    ExactNearestNeighborIteratorTestSuite, ExactNearestNeighborIteratorParameterizedTest,
+    ::testing::Values(TestParam(denseSpecDouble, denseSpecDouble), TestParam(denseSpecFloat, denseSpecFloat),
+                      TestParam(mixed_spec, denseSpecDouble), TestParam(denseSpecDouble, denseSpecDouble, true),
+                      TestParam(denseSpecFloat, denseSpecFloat, true), TestParam(mixed_spec, denseSpecDouble, true)));
 
 TEST_P(ExactNearestNeighborIteratorParameterizedTest, require_that_iterator_returns_expected_results) {
     auto param = GetParam();
-    verify_iterator_returns_expected_results(param.attribute_tensor_type_spec, param.query_tensor_type_spec);
+    verify_iterator_returns_expected_results(param.attribute_tensor_type_spec, param.query_tensor_type_spec,
+                                             param.prefetch_tensors);
 }
 
 void verify_iterator_returns_filtered_results(const std::string& attribute_tensor_type_spec,
-                                              const std::string& query_tensor_type_spec) {
+                                              const std::string& query_tensor_type_spec, bool prefetch_tensors) {
     Fixture fixture(attribute_tensor_type_spec);
+    fixture._prefetch_tensors = prefetch_tensors;
     fixture.ensureSpace(6);
     fixture.setFilter({1, 3, 4});
     fixture.setTensor(1, 3.0, 4.0);
@@ -265,12 +275,14 @@ void verify_iterator_returns_filtered_results(const std::string& attribute_tenso
 
 TEST_P(ExactNearestNeighborIteratorParameterizedTest, require_that_iterator_returns_filtered_results) {
     auto param = GetParam();
-    verify_iterator_returns_filtered_results(param.attribute_tensor_type_spec, param.query_tensor_type_spec);
+    verify_iterator_returns_filtered_results(param.attribute_tensor_type_spec, param.query_tensor_type_spec,
+                                             param.prefetch_tensors);
 }
 
 void verify_iterator_collects_statistics(const std::string& attribute_tensor_type_spec,
-                                         const std::string& query_tensor_type_spec) {
+                                         const std::string& query_tensor_type_spec, bool prefetch_tensors) {
     Fixture fixture(attribute_tensor_type_spec);
+    fixture._prefetch_tensors = prefetch_tensors;
     fixture.ensureSpace(6);
     fixture.setTensor(1, 3.0, 4.0);
     fixture.setTensor(2, 6.0, 8.0);
@@ -296,11 +308,12 @@ void verify_iterator_collects_statistics(const std::string& attribute_tensor_typ
 
 TEST_P(ExactNearestNeighborIteratorParameterizedTest, require_that_iterator_collects_statistics) {
     auto param = GetParam();
-    verify_iterator_collects_statistics(param.attribute_tensor_type_spec, param.query_tensor_type_spec);
+    verify_iterator_collects_statistics(param.attribute_tensor_type_spec, param.query_tensor_type_spec,
+                                        param.prefetch_tensors);
 }
 
 TEST(ExactNearestNeighborIteratorTest, strict_iterator_skips_documents_not_passing_multi_part_filter) {
-    Fixture fixture(denseSpecFloat);
+    Fixture            fixture(denseSpecFloat);
     constexpr uint32_t num_docs = 200;
     fixture.ensureSpace(num_docs);
     for (uint32_t docid = 1; docid <= num_docs; ++docid) {
@@ -315,8 +328,8 @@ TEST(ExactNearestNeighborIteratorTest, strict_iterator_skips_documents_not_passi
     }
     for (uint32_t docid = 1; docid < docid_limit; ++docid) {
         // passing docs only in some parts, and right at part boundaries
-        if ((docid < 90 && docid % 13 == 0) || docid == 39 || docid == 40 || docid == 150 ||
-            docid == docid_limit - 1) {
+        if ((docid < 90 && docid % 13 == 0) || docid == 39 || docid == 40 || docid == 150 || docid == docid_limit - 1)
+        {
             passing.push_back(docid);
             size_t i = 0;
             while (docid >= parts[i]->size()) {
@@ -331,7 +344,7 @@ TEST(ExactNearestNeighborIteratorTest, strict_iterator_skips_documents_not_passi
     auto query = createTensor(denseSpecFloat, 3.0, 1.0);
 
     fixture._global_filter = GlobalFilter::create(std::move(parts));
-    auto multi_strict = get_search_stats<true>(fixture, *query);
+    auto         multi_strict = get_search_stats<true>(fixture, *query);
     SimpleResult multi_strict_result = find_matches<true>(fixture, *query);
     SimpleResult multi_non_strict_result = find_matches<false>(fixture, *query);
 
@@ -369,7 +382,7 @@ TEST(ExactNearestNeighborIteratorTest, filter_skipping_is_only_used_for_sparse_f
 }
 
 TEST(ExactNearestNeighborIteratorTest, strict_iterator_with_dense_filter_returns_filtered_results) {
-    Fixture fixture(denseSpecFloat);
+    Fixture            fixture(denseSpecFloat);
     constexpr uint32_t num_docs = 200;
     fixture.ensureSpace(num_docs);
     for (uint32_t docid = 1; docid <= num_docs; ++docid) {
@@ -400,7 +413,8 @@ struct ModuloFilter : GlobalFilter {
     uint32_t limit;
     uint32_t mod;
     bool     invert;
-    ModuloFilter(uint32_t limit_in, uint32_t mod_in, bool invert_in) : limit(limit_in), mod(mod_in), invert(invert_in) {}
+    ModuloFilter(uint32_t limit_in, uint32_t mod_in, bool invert_in)
+        : limit(limit_in), mod(mod_in), invert(invert_in) {}
     bool is_active() const override { return true; }
     uint32_t size() const override { return limit; }
     uint32_t count() const override { return invert ? (limit - 1 - (limit - 1) / mod) : (limit - 1) / mod; }
@@ -417,10 +431,11 @@ std::vector<uint32_t> seek_range(SearchIterator& search, uint32_t begin, uint32_
 }
 
 // dense: filter passes 4/5 of the docs (strict iterator tests each docid), otherwise 1/3 (strict iterator skips)
-void verify_ranges_and_generic_filter(bool strict, bool dense) {
-    const uint32_t mod = dense ? 5 : 3;
-    auto           passes = [dense, mod](uint32_t docid) { return ((docid % mod) == 0) != dense; };
-    Fixture fixture(denseSpecFloat);
+// prefetch: strict iterator prefetches tensors of upcoming candidates
+void verify_ranges_and_generic_filter(bool strict, bool dense, bool prefetch) {
+    const uint32_t     mod = dense ? 5 : 3;
+    auto               passes = [dense, mod](uint32_t docid) { return ((docid % mod) == 0) != dense; };
+    Fixture            fixture(denseSpecFloat);
     constexpr uint32_t num_docs = 100;
     fixture.ensureSpace(num_docs);
     for (uint32_t docid = 1; docid <= num_docs; ++docid) {
@@ -439,8 +454,8 @@ void verify_ranges_and_generic_filter(bool strict, bool dense) {
     auto& tfmd = *(md->resolveTermField(0));
     auto  make_search = [&](const GlobalFilter& filter, NearestNeighborDistanceHeap& heap) {
         return ExactNearestNeighborIterator::create(nullptr, strict, tfmd,
-                                                    std::make_unique<DistanceCalculator>(*fixture._attr, *query),
-                                                    heap, filter, true);
+                                                     std::make_unique<DistanceCalculator>(*fixture._attr, *query),
+                                                     heap, filter, true, prefetch);
     };
     std::vector<std::unique_ptr<BitVector>> parts;
     parts.push_back(BitVector::create(1, 30));
@@ -457,11 +472,12 @@ void verify_ranges_and_generic_filter(bool strict, bool dense) {
     for (auto& part : parts) {
         part->invalidateCachedCount();
     }
-    auto             multi = GlobalFilter::create(std::move(parts));
+    auto         multi = GlobalFilter::create(std::move(parts));
     ModuloFilter generic(docid_limit, mod, dense);
     EXPECT_EQ(ExactNearestNeighborIterator::should_skip_with_filter(*multi), !dense);
     EXPECT_EQ(ExactNearestNeighborIterator::should_skip_with_filter(generic), !dense);
     for (const GlobalFilter* filter : std::initializer_list<const GlobalFilter*>{multi.get(), &generic}) {
+        SCOPED_TRACE(std::string(filter == &generic ? "generic" : "bitvector") + " filter");
         NearestNeighborDistanceHeap heap(2);
         auto                        search = make_search(*filter, heap);
         if (strict) {
@@ -491,13 +507,23 @@ void verify_ranges_and_generic_filter(bool strict, bool dense) {
 }
 
 TEST(ExactNearestNeighborIteratorTest, strict_iterator_handles_ranges_and_generic_filters) {
-    verify_ranges_and_generic_filter(true, false);
-    verify_ranges_and_generic_filter(true, true);
+    verify_ranges_and_generic_filter(true, false, false);
+    verify_ranges_and_generic_filter(true, true, false);
 }
 
 TEST(ExactNearestNeighborIteratorTest, non_strict_iterator_handles_ranges_and_generic_filters) {
-    verify_ranges_and_generic_filter(false, false);
-    verify_ranges_and_generic_filter(false, true);
+    verify_ranges_and_generic_filter(false, false, false);
+    verify_ranges_and_generic_filter(false, true, false);
+}
+
+TEST(ExactNearestNeighborIteratorTest, strict_iterator_with_tensor_prefetch_handles_ranges_and_generic_filters) {
+    verify_ranges_and_generic_filter(true, false, true);
+    verify_ranges_and_generic_filter(true, true, true);
+}
+
+TEST(ExactNearestNeighborIteratorTest, non_strict_iterator_ignores_tensor_prefetch) {
+    verify_ranges_and_generic_filter(false, false, true);
+    verify_ranges_and_generic_filter(false, true, true);
 }
 
 TEST(NnsIndexIteratorTest, require_that_iterator_collects_statistics_for_multiple_subspaces) {
@@ -533,8 +559,9 @@ template <bool strict> std::vector<feature_t> get_rawscores(Fixture& env, const 
     auto  dff = search::tensor::make_distance_function_factory(DistanceMetric::Euclidean, qtv.cells().type);
     NearestNeighborDistanceHeap dh(2);
     auto                        dummy_filter = GlobalFilter::create();
-    auto                        search = ExactNearestNeighborIterator::create(
-        nullptr, strict, tfmd, std::make_unique<DistanceCalculator>(attr, qtv), dh, *dummy_filter, false);
+    auto                        search =
+        ExactNearestNeighborIterator::create(nullptr, strict, tfmd, std::make_unique<DistanceCalculator>(attr, qtv),
+                                             dh, *dummy_filter, false, env._prefetch_tensors);
     uint32_t limit = attr.getNumDocs();
     uint32_t docid = 1;
     search->initRange(docid, limit);
@@ -550,8 +577,9 @@ template <bool strict> std::vector<feature_t> get_rawscores(Fixture& env, const 
 }
 
 void verify_iterator_sets_expected_rawscore(const std::string& attribute_tensor_type_spec,
-                                            const std::string& query_tensor_type_spec) {
+                                            const std::string& query_tensor_type_spec, bool prefetch_tensors) {
     Fixture fixture(attribute_tensor_type_spec);
+    fixture._prefetch_tensors = prefetch_tensors;
     fixture.ensureSpace(6);
     fixture.setTensor(1, 3.0, 4.0);
     fixture.setTensor(2, 5.0, 12.0);
@@ -575,7 +603,8 @@ void verify_iterator_sets_expected_rawscore(const std::string& attribute_tensor_
 
 TEST_P(ExactNearestNeighborIteratorParameterizedTest, require_that_iterator_sets_expected_rawscore) {
     auto param = GetParam();
-    verify_iterator_sets_expected_rawscore(param.attribute_tensor_type_spec, param.query_tensor_type_spec);
+    verify_iterator_sets_expected_rawscore(param.attribute_tensor_type_spec, param.query_tensor_type_spec,
+                                           param.prefetch_tensors);
 }
 
 void expect_match(SearchIterator& itr, uint32_t docid) {

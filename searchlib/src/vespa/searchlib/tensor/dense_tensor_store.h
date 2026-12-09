@@ -97,11 +97,16 @@ public:
         return {getRawBuffer(ref), 1, _subspace_type};
     }
     void prefetch_vectors(EntryRef ref) const noexcept {
-        const auto cells = get_typed_cells(ref);
-
-        const auto buf = cells.unsafe_typify<char>();
-        for (size_t i = 0; i < buf.size(); i += 64) {
-            __builtin_prefetch(buf.data() + i);
+        if (!ref.valid()) [[unlikely]] {
+            return;
+        }
+        // Prefetch every cache line covered by the tensor cells. Note that the size must be in bytes,
+        // not in cells (e.g. 128 float cells span 8 cache lines, not 2).
+        constexpr uintptr_t line_size = 64;
+        const auto          begin = reinterpret_cast<uintptr_t>(getRawBuffer(ref));
+        const uintptr_t     end = begin + getBufSize();
+        for (uintptr_t line = begin & ~(line_size - 1); line < end; line += line_size) {
+            __builtin_prefetch(reinterpret_cast<const void*>(line));
         }
     }
 

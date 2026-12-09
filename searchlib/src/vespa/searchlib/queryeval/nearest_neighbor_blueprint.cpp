@@ -246,7 +246,8 @@ NearestNeighborBlueprint::createLeafSearch(const search::fef::TermFieldMatchData
     return ExactNearestNeighborIterator::create(
         _eval_stats, strict(), tfmd,
         std::make_unique<search::tensor::DistanceCalculator>(_attr_tensor, _query_tensor, _quantize_query),
-        _distance_heap, *_global_filter, _matching_phase != MatchingPhase::FIRST_PHASE);
+        _distance_heap, *_global_filter, _matching_phase != MatchingPhase::FIRST_PHASE,
+        _hnsw_params.prefetch_tensors);
 }
 
 void NearestNeighborBlueprint::install_stats(QueryEvalStats& stats) {
