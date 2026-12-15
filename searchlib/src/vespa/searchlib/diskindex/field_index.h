@@ -96,6 +96,7 @@ public:
     PostingListFileRange get_bitvector_file_range(index::BitVectorDictionaryLookupResult lookup_result) const {
         return _bit_vector_dict->get_bitvector_file_range(lookup_result);
     }
+    bool is_bit_vector_memory_mapped() const noexcept { return _bit_vector_dict && _bit_vector_dict->get_memory_mapped(); }
     std::unique_ptr<search::queryeval::SearchIterator>
     create_iterator(const search::index::DictionaryLookupResult& lookup_result,
                     const index::PostingListHandle& handle, const search::fef::TermFieldMatchDataArray& tfmda) const;

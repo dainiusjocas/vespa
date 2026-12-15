@@ -5,6 +5,10 @@
 #include <vespa/vespalib/util/doom.h>
 #include <vespa/vespalib/util/thread_bundle.h>
 
+namespace vespalib::alloc {
+class WillNeedAdvisor;
+}
+
 namespace search::queryeval {
 
 /**
@@ -17,11 +21,16 @@ public:
     double hit_rate() const noexcept { return _hitRate; }
     const vespalib::Doom& doom() const noexcept { return _doom; }
     vespalib::ThreadBundle& thread_bundle() const noexcept { return _thread_bundle; }
+    // Optional collector of memory ranges to prefetch, see diskindex::PostingListPrefetch. May be nullptr.
+    vespalib::alloc::WillNeedAdvisor* will_need_advisor() const noexcept { return _will_need_advisor; }
 
     static const ExecuteInfo FULL;
     static ExecuteInfo create(const ExecuteInfo& org) noexcept { return create(org._hitRate, org); }
     static ExecuteInfo create(double hitRate, const ExecuteInfo& org) noexcept {
-        return {hitRate, org._doom, org.thread_bundle()};
+        return {hitRate, org._doom, org.thread_bundle(), org._will_need_advisor};
+    }
+    static ExecuteInfo create(const ExecuteInfo& org, vespalib::alloc::WillNeedAdvisor* will_need_advisor) noexcept {
+        return {org._hitRate, org._doom, org.thread_bundle(), will_need_advisor};
     }
 
     static ExecuteInfo create(double hitRate, const vespalib::Doom& doom,
@@ -35,11 +44,13 @@ public:
     }
 
 private:
-    ExecuteInfo(double hitRate_in, const vespalib::Doom& doom, vespalib::ThreadBundle& thread_bundle_in) noexcept
-        : _doom(doom), _thread_bundle(thread_bundle_in), _hitRate(hitRate_in) {}
-    const vespalib::Doom    _doom;
-    vespalib::ThreadBundle& _thread_bundle;
-    double                  _hitRate;
+    ExecuteInfo(double hitRate_in, const vespalib::Doom& doom, vespalib::ThreadBundle& thread_bundle_in,
+                vespalib::alloc::WillNeedAdvisor* will_need_advisor = nullptr) noexcept
+        : _doom(doom), _thread_bundle(thread_bundle_in), _will_need_advisor(will_need_advisor), _hitRate(hitRate_in) {}
+    const vespalib::Doom              _doom;
+    vespalib::ThreadBundle&           _thread_bundle;
+    vespalib::alloc::WillNeedAdvisor* _will_need_advisor;
+    double                            _hitRate;
 };
 
 } // namespace search::queryeval

@@ -26,6 +26,7 @@ vespa_add_library(searchlib_diskindex OBJECT
     pagedict4file.cpp
     pagedict4randread.cpp
     posting_list_cache.cpp
+    posting_list_prefetch.cpp
     wordnummapper.cpp
     zc4_posting_header.cpp
     zc4_posting_reader.cpp

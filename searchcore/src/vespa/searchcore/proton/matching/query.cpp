@@ -14,6 +14,7 @@
 #include <vespa/document/datatype/positiondatatype.h>
 #include <vespa/searchlib/common/geo_location_parser.h>
 #include <vespa/searchlib/common/geo_location_spec.h>
+#include <vespa/searchlib/diskindex/posting_list_prefetch.h>
 #include <vespa/searchlib/engine/trace.h>
 #include <vespa/searchlib/parsequery/stackdumpiterator.h>
 #include <vespa/searchlib/query/proto_tree_converter.h>
@@ -25,6 +26,7 @@
 #include <vespa/searchlib/queryeval/queryeval_stats.h>
 #include <vespa/vespalib/util/issue.h>
 #include <vespa/vespalib/util/thread_bundle.h>
+#include <vespa/vespalib/util/will_need_advisor.h>
 
 #include <queue>
 
@@ -259,7 +261,14 @@ void Query::optimize(InFlow in_flow, bool sort_by_cost, bool keep_order) {
 }
 
 void Query::fetchPostings(const ExecuteInfo& executeInfo) {
-    _blueprint->fetchPostings(executeInfo);
+    if (search::diskindex::PostingListPrefetch::enabled()) {
+        // Collect the memory mapped posting lists of all terms, then let the kernel read them concurrently.
+        vespalib::alloc::WillNeedAdvisor advisor;
+        _blueprint->fetchPostings(ExecuteInfo::create(executeInfo, &advisor));
+        advisor.advise();
+    } else {
+        _blueprint->fetchPostings(executeInfo);
+    }
 }
 
 void Query::handle_global_filter(const IRequestContext&          requestContext,

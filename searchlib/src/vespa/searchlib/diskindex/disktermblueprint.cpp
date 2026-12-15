@@ -2,6 +2,8 @@
 
 #include "disktermblueprint.h"
 
+#include "posting_list_prefetch.h"
+
 #include <vespa/check_require.h>
 #include <vespa/searchlib/common/bitvectoriterator.h>
 #include <vespa/searchlib/queryeval/booleanmatchiteratorwrapper.h>
@@ -9,6 +11,7 @@
 #include <vespa/searchlib/queryeval/flow_tuning.h>
 #include <vespa/searchlib/queryeval/intermediate_blueprints.h>
 #include <vespa/vespalib/objects/visit.h>
+#include <vespa/vespalib/util/will_need_advisor.h>
 
 #include <cinttypes>
 #include <format>
@@ -78,7 +81,6 @@ void DiskTermBlueprint::log_posting_list_read() const {
 }
 
 void DiskTermBlueprint::fetchPostings(const queryeval::ExecuteInfo& execInfo) {
-    (void)execInfo;
     if (!_fetchPostingsDone) {
         if (use_bitvector() && _bitvector_lookup_result.valid()) {
             if (LOG_WOULD_LOG(debug)) [[unlikely]] {
@@ -92,8 +94,24 @@ void DiskTermBlueprint::fetchPostings(const queryeval::ExecuteInfo& execInfo) {
             }
             _postingHandle = _field_index.read_posting_list(_lookupRes);
         }
+        if (execInfo.will_need_advisor() != nullptr) {
+            add_prefetch_ranges(*execInfo.will_need_advisor());
+        }
     }
     _fetchPostingsDone = true;
+}
+
+void DiskTermBlueprint::add_prefetch_ranges(vespalib::alloc::WillNeedAdvisor& advisor) const {
+    // Only memory mapped data is prefetched. Data read with pread or from the posting list cache is already in memory.
+    if (_bitVector) {
+        if (_field_index.is_bit_vector_memory_mapped()) {
+            auto range = _field_index.get_bitvector_file_range(_bitvector_lookup_result);
+            advisor.add(_bitVector->getStart(), PostingListPrefetch::limit(range.size()));
+        }
+    } else if (_postingHandle._mem != nullptr && !_postingHandle._allocMem) {
+        auto range = _field_index.get_posting_list_file_range(_lookupRes);
+        advisor.add(_postingHandle._mem, PostingListPrefetch::limit(range.size()));
+    }
 }
 
 queryeval::FlowStats DiskTermBlueprint::calculate_flow_stats(uint32_t docid_limit) const {

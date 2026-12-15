@@ -18,6 +18,7 @@
 #include <vespa/searchlib/util/directory_traverse.h>
 #include <vespa/vespalib/gtest/gtest.h>
 #include <vespa/vespalib/stllike/asciistream.h>
+#include <vespa/vespalib/util/will_need_advisor.h>
 
 #include <filesystem>
 #include <set>
@@ -146,6 +147,7 @@ protected:
     void requireThatBlueprintCanCreateSearchIterators();
     void requireThatSearchIteratorsConforms();
     void require_that_get_stats_works();
+    void require_that_prefetch_ranges_are_collected(const IOSettings& io_settings);
     void build_index(const IOSettings& io_settings, const EmptySettings& empty_settings);
     void test_empty_settings(const EmptySettings& empty_settings);
     void test_io_settings(const IOSettings& io_settings);
@@ -445,6 +447,21 @@ void DiskIndexTest::requireThatBlueprintCanCreateSearchIterators() {
     }
 }
 
+void DiskIndexTest::require_that_prefetch_ranges_are_collected(const IOSettings& io_settings) {
+    // Posting list for 'w1' in 'f1' and bitvector for 'w2' in 'f2'.
+    for (auto [field, word] :
+         {std::make_pair(FieldSpec("f1", 0, 0), "w1"), std::make_pair(FieldSpec("f2", 0, 0, true), "w2")}) {
+        SCOPED_TRACE(word);
+        search::fef::MatchDataLayout     mdl;
+        vespalib::alloc::WillNeedAdvisor advisor;
+        auto                             b = _index->createBlueprint(_requestContext, field, makeTerm(word), mdl);
+        b->basic_plan(true, 100);
+        b->fetchPostings(ExecuteInfo::create(ExecuteInfo::FULL, &advisor));
+        // Only memory mapped posting lists and bitvectors are prefetched.
+        EXPECT_EQ(!io_settings._use_mmap, advisor.empty());
+    }
+}
+
 void DiskIndexTest::build_index(const IOSettings& io_settings, const EmptySettings& empty_settings) {
     vespalib::asciistream name;
     int                   io_settings_num = 1;
@@ -516,6 +533,7 @@ void DiskIndexTest::test_io_settings(const IOSettings& io_settings) {
     } else {
         ASSERT_FALSE(posting_list_cache);
     }
+    require_that_prefetch_ranges_are_collected(io_settings);
 }
 
 TEST_F(DiskIndexTest, empty_settings_empty_field_empty_doc_empty_word) {
