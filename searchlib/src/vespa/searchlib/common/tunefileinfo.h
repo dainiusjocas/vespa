@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <memory>
 
 namespace search {
@@ -128,19 +129,33 @@ public:
  * Controls file access for indexed fields and dictionary during
  * search.
  */
+/**
+ * Controls prefetching (madvise(MADV_WILLNEED)) of memory mapped disk index posting lists and
+ * bitvectors before matching, see diskindex::FieldIndex::add_posting_list_prefetch().
+ */
+struct TunePostingListPrefetch {
+    bool   enabled = false;
+    size_t max_bytes = 0;     // max bytes prefetched per posting list or bitvector, 0 means no limit
+    bool   all_terms = false; // prefetch all data of non-strict terms expected to touch only parts of it
+    bool operator==(const TunePostingListPrefetch& rhs) const noexcept = default;
+};
+
 class TuneFileSearch {
 public:
-    TuneFileRandRead _read;
-    bool             _force_memory_map_posting_list;
+    TuneFileRandRead        _read;
+    bool                    _force_memory_map_posting_list;
+    TunePostingListPrefetch _prefetch;
 
-    TuneFileSearch() noexcept : _read(), _force_memory_map_posting_list(false) {}
-    TuneFileSearch(const TuneFileRandRead& r) noexcept : _read(r), _force_memory_map_posting_list(false) {}
+    TuneFileSearch() noexcept : _read(), _force_memory_map_posting_list(false), _prefetch() {}
+    TuneFileSearch(const TuneFileRandRead& r) noexcept
+        : _read(r), _force_memory_map_posting_list(false), _prefetch() {}
     void set_force_memory_map_posting_list(bool value) noexcept { _force_memory_map_posting_list = value; }
     TuneFileRandRead get_tune_file_search_posting_list() const noexcept {
         return _read.consider_force_memory_map(_force_memory_map_posting_list);
     }
     bool operator==(const TuneFileSearch& rhs) const noexcept {
-        return _read == rhs._read && _force_memory_map_posting_list == rhs._force_memory_map_posting_list;
+        return _read == rhs._read && _force_memory_map_posting_list == rhs._force_memory_map_posting_list &&
+               _prefetch == rhs._prefetch;
     }
     bool operator!=(const TuneFileSearch& rhs) const noexcept { return !operator==(rhs); }
 };

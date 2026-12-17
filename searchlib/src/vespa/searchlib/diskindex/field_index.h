@@ -6,6 +6,7 @@
 #include "i_posting_list_cache.h"
 #include "zcposoccrandread.h"
 
+#include <vespa/searchlib/common/tunefileinfo.h>
 #include <vespa/searchlib/index/dictionary_lookup_result.h>
 #include <vespa/searchlib/index/dictionaryfile.h>
 #include <vespa/searchlib/index/field_length_info.h>
@@ -14,6 +15,10 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+
+namespace vespalib::alloc {
+class WillNeedAdvisor;
+}
 
 namespace search::diskindex {
 
@@ -51,6 +56,14 @@ class FieldIndex : public IPostingListCache::IPostingListFileBacking {
         }
     };
 
+    // Settings for prefetching memory mapped posting lists and bitvectors, see add_posting_list_prefetch().
+    struct Prefetch {
+        TunePostingListPrefetch tune;
+        size_t                  max_range_size = 0;    // max size of one MADV_WILLNEED range on the device
+        size_t                  fault_read_size = 0;   // bytes read by one page fault
+        uint64_t                posting_file_size = 0; // limits the decode prefetch padding at the end of file
+    };
+
     std::shared_ptr<DiskPostingFile>               _posting_file;
     std::shared_ptr<BitVectorDictionary>           _bit_vector_dict;
     std::unique_ptr<index::DictionaryFileRandRead> _dict;
@@ -63,6 +76,7 @@ class FieldIndex : public IPostingListCache::IPostingListFileBacking {
     static std::atomic<uint64_t>                   _file_id_source;
     uint32_t                                       _field_id;
     common::CreateAndFreezeTimes                   _create_and_freeze_times;
+    Prefetch                                       _prefetch;
 
     static uint64_t get_next_file_id() noexcept { return _file_id_source.fetch_add(1) + 1; }
 
@@ -96,7 +110,32 @@ public:
     PostingListFileRange get_bitvector_file_range(index::BitVectorDictionaryLookupResult lookup_result) const {
         return _bit_vector_dict->get_bitvector_file_range(lookup_result);
     }
-    bool is_bit_vector_memory_mapped() const noexcept { return _bit_vector_dict && _bit_vector_dict->get_memory_mapped(); }
+    /*
+     * Add the memory mapped data of a posting list or bitvector read by read_posting_list() or
+     * read_bit_vector() to the advisor, if prefetch is enabled. Data that is not memory mapped is
+     * already in memory and is not added.
+     *
+     * See prefetch_size() for how much is prefetched.
+     */
+    void add_posting_list_prefetch(const search::index::DictionaryLookupResult& lookup_result,
+                                   const index::PostingListHandle& handle, bool strict, double hit_rate,
+                                   uint32_t docid_limit, vespalib::alloc::WillNeedAdvisor& advisor) const;
+    /*
+     * The number of bytes to prefetch of posting list or bitvector data of the given size.
+     *
+     * A strict term reads all of its data. A non-strict term is only seeked to the documents
+     * matched by the terms before it (hit_rate is the expected fraction of the docid space seeked),
+     * but always reads the start of its data when its iterator is set up. Counted in units of what
+     * one page fault reads (fault_read_size: one page, or the readahead window unless
+     * search.mmap.advise is RANDOM), a non-strict term is expected to touch 1 + hit_rate * docid_limit
+     * units. If that covers all of its data, all of it is prefetched, otherwise only the first unit.
+     * The result is limited by tune.max_bytes.
+     */
+    static size_t prefetch_size(size_t size, bool strict, double hit_rate, uint32_t docid_limit,
+                                const TunePostingListPrefetch& tune, size_t fault_read_size) noexcept;
+    void add_bit_vector_prefetch(index::BitVectorDictionaryLookupResult lookup_result, const BitVector& bit_vector,
+                                 bool strict, double hit_rate, uint32_t docid_limit,
+                                 vespalib::alloc::WillNeedAdvisor& advisor) const;
     std::unique_ptr<search::queryeval::SearchIterator>
     create_iterator(const search::index::DictionaryLookupResult& lookup_result,
                     const index::PostingListHandle& handle, const search::fef::TermFieldMatchDataArray& tfmda) const;

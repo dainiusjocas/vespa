@@ -229,6 +229,22 @@ TEST(ProtonConfigFetcherTest, require_that_bootstrap_config_manager_updates_conf
     ASSERT_TRUE(f1.configEqual(*f2.getConfig()));
 }
 
+TEST(ProtonConfigFetcherTest, require_that_posting_list_prefetch_config_is_propagated) {
+    ConfigTestFixture      f1("search");
+    BootstrapConfigManager f2(f1.configId);
+    ConfigRetriever        f3(f2.createConfigKeySet(), f1.context);
+    f2.update(f3.getBootstrapConfigs());
+    EXPECT_EQ(search::TunePostingListPrefetch(), f2.getConfig()->getTuneFileDocumentDBSP()->_index._search._prefetch);
+    f1.bootstrap_config_builder.proton.search.mmap.prefetch.enabled = true;
+    f1.bootstrap_config_builder.proton.search.mmap.prefetch.maxbytes = 65536;
+    f1.reload();
+    f2.update(f3.getBootstrapConfigs());
+    const auto& prefetch = f2.getConfig()->getTuneFileDocumentDBSP()->_index._search._prefetch;
+    EXPECT_TRUE(prefetch.enabled);
+    EXPECT_EQ(65536u, prefetch.max_bytes);
+    EXPECT_FALSE(prefetch.all_terms);
+}
+
 namespace {
 
 DocumentDBConfig::SP getDocumentDBConfig(ConfigTestFixture& f, DocumentDBConfigManager& mgr, const HwInfo& hwInfo) {

@@ -21,7 +21,8 @@ public:
     double hit_rate() const noexcept { return _hitRate; }
     const vespalib::Doom& doom() const noexcept { return _doom; }
     vespalib::ThreadBundle& thread_bundle() const noexcept { return _thread_bundle; }
-    // Optional collector of memory ranges to prefetch, see diskindex::PostingListPrefetch. May be nullptr.
+    // Optional collector of memory ranges to prefetch, see diskindex::FieldIndex::add_posting_list_prefetch().
+    // May be nullptr.
     vespalib::alloc::WillNeedAdvisor* will_need_advisor() const noexcept { return _will_need_advisor; }
 
     static const ExecuteInfo FULL;
@@ -46,7 +47,10 @@ public:
 private:
     ExecuteInfo(double hitRate_in, const vespalib::Doom& doom, vespalib::ThreadBundle& thread_bundle_in,
                 vespalib::alloc::WillNeedAdvisor* will_need_advisor = nullptr) noexcept
-        : _doom(doom), _thread_bundle(thread_bundle_in), _will_need_advisor(will_need_advisor), _hitRate(hitRate_in) {}
+        : _doom(doom),
+          _thread_bundle(thread_bundle_in),
+          _will_need_advisor(will_need_advisor),
+          _hitRate(hitRate_in) {}
     const vespalib::Doom              _doom;
     vespalib::ThreadBundle&           _thread_bundle;
     vespalib::alloc::WillNeedAdvisor* _will_need_advisor;

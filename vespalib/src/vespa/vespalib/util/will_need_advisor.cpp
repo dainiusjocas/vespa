@@ -80,7 +80,7 @@ size_t process_madvise_ranges(const std::vector<WillNeedAdvisor::Range>& ranges,
     iov.reserve(std::min(last - first, max_iov));
     size_t done = first;
     size_t skipped = 0;
-    while (done < last && skipped <= max_skipped_ranges) {
+    while (done < last && skipped < max_skipped_ranges) {
         size_t batch_end = std::min(last, done + max_iov);
         iov.clear();
         for (size_t i = done; i < batch_end; ++i) {
@@ -139,12 +139,12 @@ WillNeedAdvisor::WillNeedAdvisor(size_t max_range_size) : _ranges(), _max_range_
 
 WillNeedAdvisor::~WillNeedAdvisor() = default;
 
-void WillNeedAdvisor::add(const void* buf, size_t size) {
+void WillNeedAdvisor::add(const void* buf, size_t size, size_t max_range_size) {
     if (buf == nullptr || size == 0) {
         return;
     }
     auto start = reinterpret_cast<uintptr_t>(buf);
-    _ranges.push_back(Range{start, start + size});
+    _ranges.push_back(Range{start, start + size, max_range_size});
 }
 
 WillNeedAdvisor::Result WillNeedAdvisor::advise(Method method) {
@@ -177,24 +177,26 @@ void WillNeedAdvisor::merge_page_ranges(std::vector<Range>& ranges, size_t page_
     for (auto& range : ranges) {
         range.start &= page_mask;
         range.end = (range.end + (page_size_in - 1)) & page_mask;
+        // Chunk size: a page multiple, at least one page.
+        size_t max_size = (range.max_size != 0) ? range.max_size : max_range_size;
+        range.max_size = std::max(max_size & page_mask, page_size_in);
     }
     std::sort(ranges.begin(), ranges.end(), [](const Range& a, const Range& b) { return a.start < b.start; });
     auto out = ranges.begin();
     for (auto it = ranges.begin(); it != ranges.end(); ++it) {
         if (out != ranges.begin() && it->start <= (out - 1)->end) {
             (out - 1)->end = std::max((out - 1)->end, it->end);
+            (out - 1)->max_size = std::min((out - 1)->max_size, it->max_size);
         } else {
             *out++ = *it;
         }
     }
     ranges.erase(out, ranges.end());
-    const uintptr_t chunk =
-        std::max(static_cast<uintptr_t>(max_range_size) & page_mask, static_cast<uintptr_t>(page_size_in));
-    if (std::any_of(ranges.begin(), ranges.end(), [chunk](const Range& r) { return r.end - r.start > chunk; })) {
+    if (std::any_of(ranges.begin(), ranges.end(), [](const Range& r) { return r.end - r.start > r.max_size; })) {
         std::vector<Range> chunked;
         for (const auto& range : ranges) {
-            for (uintptr_t start = range.start; start < range.end; start += chunk) {
-                chunked.push_back(Range{start, std::min(start + chunk, range.end)});
+            for (uintptr_t start = range.start; start < range.end; start += range.max_size) {
+                chunked.push_back(Range{start, std::min(start + range.max_size, range.end), range.max_size});
             }
         }
         ranges = std::move(chunked);
@@ -206,34 +208,45 @@ bool WillNeedAdvisor::batching_disabled() noexcept {
 }
 
 size_t WillNeedAdvisor::max_range_size_for_path(const std::string& path) {
+    return device_read_limits_for_path(path).max_will_need();
+}
+
+WillNeedAdvisor::DeviceReadLimits WillNeedAdvisor::device_read_limits_for_path(const std::string& path) {
+    DeviceReadLimits limits{default_max_range_size, default_max_range_size};
 #ifdef __linux__
     // Find the device holding the path, or its closest existing parent directory.
     std::error_code ec;
     auto            existing = std::filesystem::absolute(std::filesystem::path(path), ec);
-    struct stat     st {};
+    struct stat     st{};
     while (ec || stat(existing.c_str(), &st) != 0) {
         if (ec || !existing.has_relative_path()) {
-            return default_max_range_size;
+            return limits;
         }
         existing = existing.parent_path();
     }
     // The kernel reads ahead at most max(bdi->io_pages, ra_pages) pages for one MADV_WILLNEED range
     // (cf. force_page_cache_ra()). For a partition, the limits are found on the disk it is part of.
     std::string dev = "/sys/dev/block/" + std::to_string(major(st.st_dev)) + ":" + std::to_string(minor(st.st_dev));
-    size_t      max_kb = 0;
-    for (const char* name : {"/bdi/read_ahead_kb", "/../bdi/read_ahead_kb", "/queue/max_sectors_kb",
-                             "/../queue/max_sectors_kb"}) {
-        if (auto kb = read_sysfs_kb(dev + name)) {
-            max_kb = std::max(max_kb, *kb);
+    auto        read_limit = [&dev](const char* name) -> std::optional<size_t> {
+        // A partition has no limits of its own; they are found on the disk it is part of.
+        for (const char* prefix : {"/", "/../"}) {
+            if (auto kb = read_sysfs_kb(dev + prefix + name)) {
+                return *kb * 1024;
+            }
         }
-    }
-    if (max_kb != 0) {
-        return std::max(max_kb * 1024, page_size);
+        return std::nullopt;
+    };
+    auto read_ahead = read_limit("bdi/read_ahead_kb");
+    auto max_io = read_limit("queue/max_sectors_kb");
+    if (read_ahead || max_io) {
+        // A readahead window of 0 still reads the faulting page.
+        limits.read_ahead = std::max(read_ahead.value_or(0), page_size);
+        limits.max_io = std::max(max_io.value_or(0), page_size);
     }
 #else
     (void)path;
 #endif
-    return default_max_range_size;
+    return limits;
 }
 
 } // namespace vespalib::alloc

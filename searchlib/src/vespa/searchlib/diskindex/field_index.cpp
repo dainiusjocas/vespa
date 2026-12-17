@@ -10,6 +10,10 @@
 #include <vespa/searchlib/common/read_stats.h>
 #include <vespa/searchlib/queryeval/searchiterator.h>
 #include <vespa/searchlib/util/disk_space_calculator.h>
+#include <vespa/vespalib/util/will_need_advisor.h>
+
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <filesystem>
 
@@ -28,7 +32,9 @@ namespace {
 const std::vector<std::string> field_file_names{"boolocc.bdat",    "boolocc.idx",      "posocc.dat.compressed",
                                                 "dictionary.pdat", "dictionary.spdat", "dictionary.ssdat"};
 
-}
+const size_t page_size = getpagesize();
+
+} // namespace
 
 std::atomic<uint64_t> FieldIndex::_file_id_source(0);
 
@@ -48,7 +54,8 @@ FieldIndex::FieldIndex()
       _posting_list_cache_enabled(false),
       _bitvector_cache_enabled(false),
       _field_id(0),
-      _create_and_freeze_times() {
+      _create_and_freeze_times(),
+      _prefetch() {
 }
 
 FieldIndex::FieldIndex(uint32_t field_id, std::shared_ptr<IPostingListCache> posting_list_cache) : FieldIndex() {
@@ -129,6 +136,19 @@ bool FieldIndex::open(const std::string& field_dir, const TuneFileSearch& tune_f
     }
     _posting_file = std::move(pFile);
     _bit_vector_dict = std::move(bDict);
+    _prefetch = Prefetch();
+    _prefetch.tune = tune_file_search._prefetch;
+    if (_prefetch.tune.enabled) {
+        auto limits = vespalib::alloc::WillNeedAdvisor::device_read_limits_for_path(postingName);
+        _prefetch.max_range_size = limits.max_will_need();
+        _prefetch.fault_read_size =
+            (tune_file_search_posting_list.getAdvise() == POSIX_FADV_RANDOM) ? page_size : limits.read_ahead;
+        std::error_code ec;
+        _prefetch.posting_file_size = std::filesystem::file_size(postingName, ec);
+        if (ec) {
+            _prefetch.posting_file_size = 0;
+        }
+    }
     _file_id = get_next_file_id();
     _size_on_disk = calculate_field_index_size_on_disk(field_dir);
     _create_and_freeze_times.merge(_posting_file->create_and_freeze_times());
@@ -142,6 +162,7 @@ void FieldIndex::reuse_files(const FieldIndex& rhs) {
     _file_id = rhs._file_id;
     _size_on_disk = rhs._size_on_disk;
     _io_stats = rhs._io_stats;
+    _prefetch = rhs._prefetch;
     _create_and_freeze_times.merge(_posting_file->create_and_freeze_times());
     _create_and_freeze_times.merge(_bit_vector_dict->create_and_freeze_times());
 }
@@ -234,6 +255,53 @@ std::shared_ptr<const BitVector> FieldIndex::read_bit_vector(BitVectorDictionary
         _io_stats->add_cached_read_operation(result->getFileBytes());
     }
     return result;
+}
+
+void FieldIndex::add_posting_list_prefetch(const DictionaryLookupResult& lookup_result,
+                                           const PostingListHandle& handle, bool strict, double hit_rate,
+                                           uint32_t docid_limit, vespalib::alloc::WillNeedAdvisor& advisor) const {
+    // Data read with pread or from the posting list cache is already in memory.
+    if (!_prefetch.tune.enabled || handle._mem == nullptr || handle._allocMem) {
+        return;
+    }
+    auto range = get_posting_list_file_range(lookup_result);
+    // The decoder reads a few bytes past the end of the posting list.
+    size_t size = range.size() + ZcPosOccRandRead::decode_prefetch_size;
+    if (range.start_offset < _prefetch.posting_file_size) {
+        size = std::min(size, size_t(_prefetch.posting_file_size - range.start_offset));
+    }
+    size = prefetch_size(size, strict, hit_rate, docid_limit, _prefetch.tune, _prefetch.fault_read_size);
+    advisor.add(handle._mem, size, _prefetch.max_range_size);
+}
+
+void FieldIndex::add_bit_vector_prefetch(BitVectorDictionaryLookupResult lookup_result, const BitVector& bit_vector,
+                                         bool strict, double hit_rate, uint32_t docid_limit,
+                                         vespalib::alloc::WillNeedAdvisor& advisor) const {
+    // Bitvectors read with pread or from the bitvector cache are already in memory.
+    if (!_prefetch.tune.enabled || !_bit_vector_dict || !_bit_vector_dict->get_memory_mapped()) {
+        return;
+    }
+    size_t size = prefetch_size(get_bitvector_file_range(lookup_result).size(), strict, hit_rate, docid_limit,
+                                _prefetch.tune, _prefetch.fault_read_size);
+    advisor.add(bit_vector.getStart(), size, _prefetch.max_range_size);
+}
+
+size_t FieldIndex::prefetch_size(size_t size, bool strict, double hit_rate, uint32_t docid_limit,
+                                 const TunePostingListPrefetch& tune, size_t fault_read_size) noexcept {
+    if (!strict && !tune.all_terms) {
+        // The start of the data is always read when the iterator is set up. Each seek reads at
+        // most one more fault unit.
+        fault_read_size = std::max(fault_read_size, size_t(1));
+        double expected_touched_units = 1.0 + hit_rate * docid_limit;
+        double units = double((size + fault_read_size - 1) / fault_read_size);
+        if (expected_touched_units < units) {
+            size = std::min(size, fault_read_size);
+        }
+    }
+    if (tune.max_bytes != 0) {
+        size = std::min(size, tune.max_bytes);
+    }
+    return size;
 }
 
 std::unique_ptr<search::queryeval::SearchIterator>

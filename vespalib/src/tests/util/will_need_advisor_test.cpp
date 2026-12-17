@@ -68,6 +68,18 @@ TEST(WillNeedAdvisorTest, long_ranges_are_split_into_chunks) {
     EXPECT_EQ(Ranges({{0, ps}, {ps, 2 * ps}}), merged({{0, 2 * ps}}, 10));
 }
 
+TEST(WillNeedAdvisorTest, max_range_size_can_be_set_per_range) {
+    // the per range max size overrides the default
+    EXPECT_EQ(Ranges({{0, 2 * ps}, {2 * ps, 3 * ps}, {10 * ps, 13 * ps}}),
+              merged({{0, 3 * ps, 2 * ps}, {10 * ps, 13 * ps}}, 64 * ps));
+    // merged ranges use the smallest max size
+    EXPECT_EQ(Ranges({{0, ps}, {ps, 2 * ps}, {2 * ps, 3 * ps}, {3 * ps, 4 * ps}}),
+              merged({{0, 2 * ps, 8 * ps}, {2 * ps, 4 * ps, ps}}, 64 * ps));
+    // per range max size is rounded down to a page multiple, and is at least one page
+    EXPECT_EQ(Ranges({{0, ps}, {ps, 2 * ps}}), merged({{0, 2 * ps, 100}}, 64 * ps));
+    EXPECT_EQ(Ranges({{0, 2 * ps}, {2 * ps, 3 * ps}}), merged({{0, 3 * ps, 2 * ps + 100}}, 64 * ps));
+}
+
 TEST(WillNeedAdvisorTest, empty_ranges_are_ignored) {
     WillNeedAdvisor advisor;
     char            buf[16];
@@ -199,6 +211,27 @@ TEST(WillNeedAdvisorTest, max_range_size_can_be_set) {
         auto result = advisor.advise(Method::PER_RANGE);
         EXPECT_EQ(1u, result.ranges);
         EXPECT_EQ(10 * page_size, result.bytes);
+    }
+}
+
+TEST(WillNeedAdvisorTest, max_range_size_can_be_set_when_adding) {
+    FileBackedMemory mem(1_Mi);
+    WillNeedAdvisor  advisor(64 * page_size);
+    advisor.add(mem.page(0), 10 * page_size, 4 * page_size);
+    advisor.add(mem.page(20), 10 * page_size);
+    auto result = advisor.advise(Method::PER_RANGE);
+    EXPECT_EQ(4u, result.ranges);
+    EXPECT_EQ(20 * page_size, result.bytes);
+}
+
+TEST(WillNeedAdvisorTest, device_read_limits_for_path_are_sane) {
+    for (const char* path : {".", "/", "will-need-advisor-dir/does/not/exist/yet", ""}) {
+        auto limits = WillNeedAdvisor::device_read_limits_for_path(path);
+        fprintf(stderr, "device read limits for '%s': read_ahead=%zu max_io=%zu\n", path, limits.read_ahead,
+                limits.max_io);
+        EXPECT_LE(page_size, limits.read_ahead);
+        EXPECT_LE(page_size, limits.max_io);
+        EXPECT_EQ(limits.max_will_need(), WillNeedAdvisor::max_range_size_for_path(path));
     }
 }
 

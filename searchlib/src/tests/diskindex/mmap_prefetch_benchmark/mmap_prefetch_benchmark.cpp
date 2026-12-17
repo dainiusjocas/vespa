@@ -2,7 +2,8 @@
 
 /**
  * Benchmark for prefetching (madvise(MADV_WILLNEED)) memory mapped posting lists and
- * bitvectors in DiskTermBlueprint::fetchPostings(), see search::diskindex::PostingListPrefetch.
+ * bitvectors in DiskTermBlueprint::fetchPostings(), see search::diskindex::FieldIndex::add_posting_list_prefetch()
+ * and the proton config search.mmap.prefetch.
  *
  * Usage:
  *   searchlib_mmap_prefetch_benchmark_app build <index_dir> [key=value ...]
@@ -16,15 +17,25 @@
  *     terms=50,100,200     number of query terms
  *     op=or                or|and: how the terms are combined
  *     filter=0             1: treat the field as `rank: filter`
+ *     unpack=1             1: unpack match data (positions) for each hit, as first-phase ranking does;
+ *                          0: only find the matching docids
  *     cold=1               0: keep the page cache warm between queries
- *     advise=normal        normal|random|sequential: same as search.mmap.advise (proton
- *                          default is SEQUENTIAL); random disables page fault readahead
- *     prefetch=off,unlimited  prefetch settings to compare: off, unlimited, or a byte
- *                          limit per posting list (e.g. 65536, 64K, 1M)
+ *     advise=sequential    normal|random|sequential: same as search.mmap.advise (proton
+ *                          default); random disables page fault readahead
+ *     prefetch=off,auto    prefetch settings to compare, each one of
+ *                            off     no prefetch
+ *                            auto    prefetch strict terms, and non-strict terms expected to touch all their
+ *                                    data; only the start of other non-strict terms
+ *                                    (search.mmap.prefetch.enabled=true)
+ *                            all     prefetch all terms
+ *                          optionally followed by a byte limit per posting list or bitvector
+ *                          (search.mmap.prefetch.maxbytes), e.g. auto:65536, all:64K, auto:1M
  *
  * For a cold run all index files are evicted from the page cache with
- * posix_fadvise(POSIX_FADV_DONTNEED) and the disk index is reopened before each query.
- * Each iteration runs the same random terms with every prefetch setting, rotating the order.
+ * posix_fadvise(POSIX_FADV_DONTNEED) before each query. The disk index is reopened before each query.
+ * Each iteration runs the same random terms with every prefetch setting, rotating the order, and
+ * checks that all settings give the same hits. read_kb is the data read from disk per query
+ * (read_bytes in /proc/self/io), showing how much more prefetch reads than the query needs.
  */
 
 #include <vespa/check_require.h>
@@ -32,7 +43,6 @@
 #include <vespa/searchlib/common/tunefileinfo.h>
 #include <vespa/searchlib/diskindex/diskindex.h>
 #include <vespa/searchlib/diskindex/indexbuilder.h>
-#include <vespa/searchlib/diskindex/posting_list_prefetch.h>
 #include <vespa/searchlib/fef/matchdata.h>
 #include <vespa/searchlib/fef/matchdatalayout.h>
 #include <vespa/searchlib/index/docidandfeatures.h>
@@ -45,26 +55,28 @@
 #include <vespa/searchlib/test/index/mock_field_length_inspector.h>
 #include <vespa/vespalib/util/will_need_advisor.h>
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <fcntl.h>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <print>
 #include <random>
 #include <string>
-#include <unistd.h>
 #include <vector>
 
 using search::TuneFileIndexing;
 using search::TuneFileSearch;
+using search::TunePostingListPrefetch;
 using search::diskindex::DiskIndex;
 using search::diskindex::IndexBuilder;
-using search::diskindex::PostingListPrefetch;
 using search::fef::MatchData;
 using search::fef::MatchDataLayout;
 using search::index::DocIdAndPosOccFeatures;
@@ -130,17 +142,14 @@ std::vector<std::string> split(const std::string& spec) {
 }
 
 struct PrefetchSetting {
-    std::string name;
-    bool        enabled;
-    size_t      max_bytes; // 0 means no limit
+    std::string             name;
+    TunePostingListPrefetch tune;
 
-    static PrefetchSetting parse(const std::string& spec) {
-        if (spec == "off") {
-            return {spec, false, 0};
-        }
-        if (spec == "unlimited") {
-            return {spec, true, 0};
-        }
+    PrefetchSetting(std::string name_in, const TunePostingListPrefetch& tune_in);
+    PrefetchSetting(const PrefetchSetting&);
+    ~PrefetchSetting();
+
+    static size_t parse_bytes(const std::string& spec) {
         size_t      pos = 0;
         size_t      value = std::stoull(spec, &pos);
         std::string suffix = spec.substr(pos);
@@ -149,16 +158,50 @@ struct PrefetchSetting {
         } else if (suffix == "M") {
             value *= 1_Mi;
         } else if (!suffix.empty()) {
-            throw std::invalid_argument(std::format("bad prefetch setting '{}'", spec));
+            throw std::invalid_argument(std::format("bad byte limit '{}'", spec));
         }
         CHECK(value > 0);
-        return {spec, true, value};
+        return value;
     }
-    void apply() const noexcept {
-        PostingListPrefetch::set_enabled(enabled);
-        PostingListPrefetch::set_max_bytes(max_bytes);
+    static PrefetchSetting parse(const std::string& spec) {
+        auto            colon = spec.find(':');
+        std::string     mode = spec.substr(0, colon);
+        PrefetchSetting res{spec, {}};
+        if (mode == "off") {
+            CHECK(colon == std::string::npos);
+            return res;
+        }
+        if (mode != "auto" && mode != "all") {
+            throw std::invalid_argument(std::format("bad prefetch setting '{}'", spec));
+        }
+        res.tune.enabled = true;
+        res.tune.all_terms = (mode == "all");
+        if (colon != std::string::npos) {
+            res.tune.max_bytes = parse_bytes(spec.substr(colon + 1));
+        }
+        return res;
     }
 };
+
+PrefetchSetting::PrefetchSetting(std::string name_in, const TunePostingListPrefetch& tune_in)
+    : name(std::move(name_in)),
+      tune(tune_in) {
+}
+PrefetchSetting::PrefetchSetting(const PrefetchSetting&) = default;
+PrefetchSetting::~PrefetchSetting() = default;
+
+// Bytes this process has caused to be read from storage (includes readahead and page faults).
+uint64_t process_read_bytes() {
+    std::ifstream in("/proc/self/io");
+    std::string   key;
+    uint64_t      value = 0;
+    while (in >> key >> value) {
+        if (key == "read_bytes:") {
+            return value;
+        }
+    }
+    return 0;
+}
 
 std::string word_name(uint32_t idx) {
     return std::format("w{:07}", idx);
@@ -182,10 +225,11 @@ int parse_advise(const std::string& advise) {
     return POSIX_FADV_NORMAL;
 }
 
-TuneFileSearch make_tune_file_search(int advise) {
+TuneFileSearch make_tune_file_search(int advise, const TunePostingListPrefetch& prefetch) {
     TuneFileSearch tune_file_search;
     tune_file_search._read.setWantMemoryMap();
     tune_file_search._read.setAdvise(advise);
+    tune_file_search._prefetch = prefetch;
     return tune_file_search;
 }
 
@@ -237,7 +281,7 @@ int build(const std::string& index_dir, const Options& opts) {
     {
         IndexBuilder builder(schema, index_dir, num_docs, num_words, field_length_inspector, tune_file_indexing,
                              file_header_ctx);
-        auto                   field_builder = builder.startField(0);
+        auto         field_builder = builder.startField(0);
         DocIdAndPosOccFeatures features;
         features.addNextOcc(0, 0, 1, 1);
         features.set_field_length(1);
@@ -266,21 +310,23 @@ struct QueryConfig {
     bool     use_and;
     bool     filter;
     int      advise;
+    bool     unpack;
 };
 
 struct QueryResult {
     double   fetch_ms = 0.0;
     double   search_ms = 0.0;
     uint32_t hits = 0;
-    double   total_ms() const noexcept { return fetch_ms + search_ms; }
+    uint64_t read_bytes = 0;
+    double total_ms() const noexcept { return fetch_ms + search_ms; }
 };
 
-QueryResult run_query(const std::string& index_dir, const QueryConfig& cfg, const std::vector<uint32_t>& words) {
+QueryResult run_query(const std::string& index_dir, const QueryConfig& cfg, const TunePostingListPrefetch& prefetch,
+                      const std::vector<uint32_t>& words) {
     DiskIndex index(index_dir, {});
-    CHECK(index.setup(make_tune_file_search(cfg.advise)));
+    CHECK(index.setup(make_tune_file_search(cfg.advise, prefetch)));
     FakeRequestContext                     req_ctx;
     MatchDataLayout                        mdl;
-    FieldSpec                              field(field_name, 0, 0, cfg.filter);
     std::unique_ptr<IntermediateBlueprint> root;
     if (cfg.use_and) {
         root = std::make_unique<AndBlueprint>();
@@ -289,6 +335,7 @@ QueryResult run_query(const std::string& index_dir, const QueryConfig& cfg, cons
     }
     for (uint32_t w : words) {
         SimpleStringTerm term(word_name(w), field_name, 0, Weight(1));
+        FieldSpec        field(field_name, 0, mdl.allocTermField(0), cfg.filter);
         root->addChild(index.createBlueprint(req_ctx, field, term, mdl));
     }
     Blueprint::UP bp = std::move(root);
@@ -297,26 +344,27 @@ QueryResult run_query(const std::string& index_dir, const QueryConfig& cfg, cons
     bp = Blueprint::optimize_and_sort(std::move(bp), InFlow(true));
 
     QueryResult result;
+    uint64_t    read_bytes_before = process_read_bytes();
     auto        start = Clock::now();
-    // Same as proton::matching::Query::fetchPostings().
-    if (PostingListPrefetch::enabled()) {
+    { // Same as proton::matching::Query::fetchPostings().
         vespalib::alloc::WillNeedAdvisor advisor;
         bp->fetchPostings(ExecuteInfo::create(ExecuteInfo::FULL, &advisor));
         advisor.advise();
-    } else {
-        bp->fetchPostings(ExecuteInfo::FULL);
     }
     result.fetch_ms = ms_since(start);
 
-    // Note: All leaves share the same TermFieldMatchData, which is OK since we do not unpack.
     start = Clock::now();
-    auto md = MatchData::makeTestInstance(1, 1);
+    auto md = mdl.createMatchData();
     auto itr = bp->createSearch(*md);
     itr->initRange(1, cfg.docid_limit);
     for (uint32_t docid = itr->seekFirst(1); docid < cfg.docid_limit; docid = itr->seekNext(docid + 1)) {
+        if (cfg.unpack) {
+            itr->unpack(docid);
+        }
         ++result.hits;
     }
     result.search_ms = ms_since(start);
+    result.read_bytes = process_read_bytes() - read_bytes_before;
     return result;
 }
 
@@ -331,34 +379,40 @@ struct Samples {
     std::vector<double> search;
     std::vector<double> total;
     double              hits = 0;
+    double              read_bytes = 0;
 
     void add(const QueryResult& res) {
         fetch.push_back(res.fetch_ms);
         search.push_back(res.search_ms);
         total.push_back(res.total_ms());
         hits += res.hits;
+        read_bytes += res.read_bytes;
     }
 };
 
 int run(const std::string& index_dir, const Options& opts) {
-    uint32_t iterations = opts.get_uint("iterations", 20);
-    bool     cold = opts.get_bool("cold", true);
-    std::string advise = opts.get("advise", "normal");
+    uint32_t    iterations = opts.get_uint("iterations", 20);
+    bool        cold = opts.get_bool("cold", true);
+    std::string advise = opts.get("advise", "sequential");
     std::string op = opts.get("op", "or");
     CHECK(op == "or" || op == "and");
     std::vector<PrefetchSetting> settings;
-    for (const auto& spec : split(opts.get("prefetch", "off,unlimited"))) {
+    for (const auto& spec : split(opts.get("prefetch", "off,auto"))) {
         settings.push_back(PrefetchSetting::parse(spec));
     }
-    QueryConfig cfg{0, op == "and", opts.get_bool("filter", false), parse_advise(advise)};
+    QueryConfig cfg{0, op == "and", opts.get_bool("filter", false), parse_advise(advise),
+                    opts.get_bool("unpack", true)};
     uint32_t    num_words = 0;
     std::ifstream(index_dir + "/" + meta_file_name) >> cfg.docid_limit >> num_words;
     CHECK(cfg.docid_limit > 0 && num_words > 0);
 
-    std::println("index: docs={} words={} op={} filter={} cold={} advise={} iterations={}", cfg.docid_limit,
-                 num_words, op, cfg.filter, cold, advise, iterations);
-    std::println("{:>6} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}", "terms", "prefetch", "fetch_p50", "search_p50",
-                 "total_p50", "total_p90", "hits_avg");
+    auto limits = vespalib::alloc::WillNeedAdvisor::device_read_limits_for_path(index_dir);
+    std::println("index: docs={} words={} op={} filter={} unpack={} cold={} advise={} iterations={} "
+                 "read_ahead_kb={} max_io_kb={}",
+                 cfg.docid_limit, num_words, op, cfg.filter, cfg.unpack, cold, advise, iterations,
+                 limits.read_ahead / 1_Ki, limits.max_io / 1_Ki);
+    std::println("{:>6} {:>12} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}", "terms", "prefetch", "fetch_p50",
+                 "search_p50", "total_p50", "total_p90", "hits_avg", "read_kb");
     std::mt19937_64       rnd(4711);
     std::vector<uint32_t> all_words(num_words);
     std::iota(all_words.begin(), all_words.end(), 0);
@@ -368,21 +422,25 @@ int run(const std::string& index_dir, const Options& opts) {
         std::vector<Samples> samples(settings.size());
         for (uint32_t i = 0; i < iterations; ++i) {
             std::shuffle(all_words.begin(), all_words.end(), rnd);
-            std::vector<uint32_t> words(all_words.begin(), all_words.begin() + num_terms);
+            std::vector<uint32_t>   words(all_words.begin(), all_words.begin() + num_terms);
+            std::optional<uint32_t> hits;
             for (size_t j = 0; j < settings.size(); ++j) {
                 size_t s = (i + j) % settings.size(); // rotate which setting runs first
                 if (cold) {
                     evict_page_cache(index_dir);
                 }
-                settings[s].apply();
-                samples[s].add(run_query(index_dir, cfg, words));
+                auto res = run_query(index_dir, cfg, settings[s].tune, words);
+                CHECK(!hits || *hits == res.hits); // prefetch must not change the result
+                hits = res.hits;
+                samples[s].add(res);
             }
         }
         for (size_t s = 0; s < settings.size(); ++s) {
             const auto& smp = samples[s];
-            std::println("{:>6} {:>10} {:>10.2f} {:>10.2f} {:>10.2f} {:>10.2f} {:>10.0f}", num_terms,
+            std::println("{:>6} {:>12} {:>10.2f} {:>10.2f} {:>10.2f} {:>10.2f} {:>10.0f} {:>10.0f}", num_terms,
                          settings[s].name, percentile(smp.fetch, 0.5), percentile(smp.search, 0.5),
-                         percentile(smp.total, 0.5), percentile(smp.total, 0.9), smp.hits / iterations);
+                         percentile(smp.total, 0.5), percentile(smp.total, 0.9), smp.hits / iterations,
+                         smp.read_bytes / iterations / 1_Ki);
         }
     }
     return 0;

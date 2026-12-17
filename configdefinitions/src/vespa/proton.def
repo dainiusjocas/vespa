@@ -184,6 +184,17 @@ search.mmap.options[] enum {POPULATE, HUGETLB} restart
 ## Advise to give to os when memory mapping disk index posting list files used for search.
 search.mmap.advise enum {NORMAL, RANDOM, SEQUENTIAL} default=SEQUENTIAL restart
 
+## Prefetch the memory mapped posting lists and bitvectors used by a query, with
+## madvise(MADV_WILLNEED), before matching starts. The disk reads for all query terms then
+## run concurrently, instead of one page fault at a time during matching. For terms that are
+## only seeked sparsely (non-strict, expected to touch a small part of their data) only the start
+## of the data, which is always read, is prefetched.
+## Only used when posting lists or bitvectors are memory mapped.
+search.mmap.prefetch.enabled bool default=false restart
+
+## Max bytes prefetched per posting list or bitvector. 0 means no limit.
+search.mmap.prefetch.maxbytes long default=0 restart
+
 ## Max number of match threads allowed to do memory-heavy result processing
 ## concurrently. Positive number means there is a limit, 0 or negative means no limit.
 ## Queries sorting on feature values always take one unit per match thread

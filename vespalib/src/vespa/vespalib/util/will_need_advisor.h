@@ -43,8 +43,17 @@ class WillNeedAdvisor {
 public:
     struct Range {
         uintptr_t start;
-        uintptr_t end; // exclusive
-        bool operator==(const Range& rhs) const noexcept = default;
+        uintptr_t end;          // exclusive
+        size_t    max_size = 0; // max chunk size for this range, 0 means the advisor default
+        // Ranges are equal if they cover the same memory.
+        bool operator==(const Range& rhs) const noexcept { return start == rhs.start && end == rhs.end; }
+    };
+    // Read limits of a block device, see device_read_limits_for_path().
+    struct DeviceReadLimits {
+        size_t read_ahead; // readahead window (read_ahead_kb), the most read by one page fault
+        size_t max_io;     // max size of one I/O request (max_sectors_kb)
+        // The longest range the kernel reads ahead for a single MADV_WILLNEED range.
+        size_t max_will_need() const noexcept { return (read_ahead > max_io) ? read_ahead : max_io; }
     };
     struct Result {
         size_t ranges = 0;   // number of ranges (after merging and chunking) successfully advised
@@ -67,12 +76,17 @@ public:
     explicit WillNeedAdvisor(size_t max_range_size);
     ~WillNeedAdvisor();
     void reserve(size_t num_ranges) { _ranges.reserve(num_ranges); }
-    void add(const void* buf, size_t size);
+    // Add a range. max_range_size (if not 0) overrides the advisor default for this range; when merged
+    // with other ranges the smallest max range size is used.
+    void add(const void* buf, size_t size, size_t max_range_size = 0);
     bool empty() const noexcept { return _ranges.empty(); }
+    // The ranges added since the last call to advise(), as added.
+    const std::vector<Range>& ranges() const noexcept { return _ranges; }
     Result advise(Method method = Method::BATCHED);
 
     // Widen ranges to page boundaries, sort and merge overlapping or adjacent ranges, then split
-    // ranges longer than max_range_size (rounded down to a page multiple). page_size must be a power of 2.
+    // ranges longer than their max size (max_range_size if not set per range, rounded down to a page
+    // multiple). page_size must be a power of 2.
     static void merge_page_ranges(std::vector<Range>& ranges, size_t page_size,
                                   size_t max_range_size = default_max_range_size);
     // True if a batched (process_madvise) call has failed in this process, and batching is disabled.
@@ -82,6 +96,9 @@ public:
     // window and the max I/O size of the device holding the file. Returns default_max_range_size if the
     // device limits are not known (not Linux, or a file system without a visible block device).
     static size_t max_range_size_for_path(const std::string& path);
+    // The read limits of the device holding the file at the given path (or below it). Returns
+    // default_max_range_size for both if the device limits are not known.
+    static DeviceReadLimits device_read_limits_for_path(const std::string& path);
 };
 
 } // namespace vespalib::alloc
